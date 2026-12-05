@@ -58,3 +58,14 @@ def _offline_agency(monkeypatch):
     from edu_bid_alert import agency
 
     monkeypatch.setattr(agency, "AgencyClient", _NoAgency)
+
+
+@pytest.fixture(autouse=True)
+def _offline_support(monkeypatch):
+    """테스트 중에는 K-Startup·기업마당에 실제로 접속하지 않는다 (시험은 fetchers 로 자료를 넣는다)."""
+    from edu_bid_alert import support
+
+    monkeypatch.delenv("COMPANY_PROFILE", raising=False)
+    monkeypatch.delenv("BIZINFO_API_KEY", raising=False)
+    monkeypatch.setattr(support, "fetch_kstartup", lambda *a, **k: [])
+    monkeypatch.setattr(support, "fetch_bizinfo", lambda *a, **k: [])
