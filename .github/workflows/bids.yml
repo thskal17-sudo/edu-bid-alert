@@ -60,7 +60,9 @@ jobs:
 
       - name: 나라장터·S2B·기관 입찰 수집 → 메일
         env:
-          G2B_API_KEY: ${{ secrets.G2B_API_KEY }}
+          G2B_API_KEY: ${{ secrets.G2B_API_KEY }}  # 나라장터·K-Startup (공공데이터포털)
+          BIZINFO_API_KEY: ${{ secrets.BIZINFO_API_KEY }}  # 기업마당 (없으면 건너뜀)
+          COMPANY_PROFILE: ${{ secrets.COMPANY_PROFILE }}  # 회사 정보 JSON (지원사업 '낼 수 있음' 판정)
           KR_PROXY_URL: ${{ secrets.KR_PROXY_URL }}  # 국내 중계 서버(네이버 클라우드). 없으면 바로 접속
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
