@@ -670,7 +670,8 @@ def run_camp(
             from . import support
 
             # 지원사업(K-Startup·기업마당)은 입찰과 따로 모으고, 실패해도 입찰 메일은 보낸다
-            out.support = support.collect_support(store.conn, now, fetchers=support_fetchers)
+            out.support = support.collect_support(store.conn, now, fetchers=support_fetchers,
+                                                  exclude=[str(w) for w in cfg.support.get("exclude") or []])
             diag["support"] = {"scanned": out.support.scanned, "new": len(out.support.new),
                                "cannot": out.support.cannot, "errors": out.support.errors}
             store.log_run(out, diag)

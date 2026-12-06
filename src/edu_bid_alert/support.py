@@ -174,24 +174,28 @@ def parse_bizinfo(payload: dict, source: str = SOURCE_BIZINFO, prefix: str = "BI
     for it in items:
         if not isinstance(it, dict):
             continue
-        title = _s(it, "pblancNm", "eventNm", "eventInfoNm", "title", "nm") or _first_named(it)
+        # 12/6 실제 응답으로 확인: 지원사업 pblancNm·pblancId·pblancUrl·reqstBeginEndDe('YYYY-MM-DD ~ YYYY-MM-DD')
+        #   행사 nttNm·eventInfoId·bizinfoUrl·rceptPd('~ YYYY-MM-DD' 접수 마감)·eventBeginEndDe·areaNm·eventInfoTyNm
+        title = _s(it, "pblancNm", "nttNm", "eventNm", "eventInfoNm", "title") or _first_named(it)
         if not title:
             continue
-        period = _s(it, "reqstBeginEndDe", "reqstDt", "eventBeginEndDe", "eventBeginEndDt", "eventDe", "eventDt")
+        period = _s(it, "reqstBeginEndDe", "rceptPd", "reqstDt", "eventBeginEndDe", "eventBeginEndDt", "eventDe")
         if not period:
             period = " ".join(str(v) for k, v in it.items() if re.search(r"(De|Dt|Date)$", k) and v)
         dates = re.findall(r"\d{4}[-./]?\d{2}[-./]?\d{2}", period)
         tags = _s(it, "hashtags", "hashTags")
         key = _s(it, "pblancId", "eventInfoId", "eventId", "seq", "id") or title
+        kind = _s(it, "eventInfoTyNm")  # 행사 종류 (교육·세미나·전시회 등)
         out.append(Support(
             notice_id=f"{prefix}-{key}", source=source, title=title,
-            org=_s(it, "jrsdInsttNm", "excInsttNm", "author", "orgNm", "hostNm"),
-            category=_s(it, "pldirSportRealmLclasCodeNm", "lcategory", "eventSeNm", "category"),
-            regions=_bizinfo_regions(" ".join([tags, _s(it, "areaNm", "eventPlace", "place")]), title),
+            org=_s(it, "jrsdInsttNm", "originEngnNm", "excInsttNm", "author", "orgNm"),
+            category=" · ".join(x for x in (kind, _s(it, "pldirSportRealmLclasCodeNm")) if x),
+            regions=_s(it, "areaNm") if _s(it, "areaNm") in ("전국",) else
+            _bizinfo_regions(" ".join([tags, _s(it, "areaNm")]), title),
             target=_s(it, "trgetNm", "target"),
-            target_detail=re.sub(r"<[^>]+>", " ", _s(it, "bsnsSumryCn", "eventCn", "description"))[:300],
-            start=_ymd(dates[0]) if dates else None, end=_ymd(dates[-1]) if dates else None,
-            url=_bizinfo_url(_s(it, "pblancUrl", "eventUrl", "detailUrl", "link", "url")),
+            target_detail=re.sub(r"<[^>]+>", " ", _s(it, "bsnsSumryCn", "nttCn", "description"))[:300],
+            start=_ymd(dates[0]) if len(dates) > 1 else None, end=_ymd(dates[-1]) if dates else None,
+            url=_bizinfo_url(_s(it, "pblancUrl", "bizinfoUrl", "orginlUrlAdres", "link", "url")),
         ))
     return out
 
@@ -207,7 +211,7 @@ def _bizinfo_regions(tags: str, title: str) -> str:
     # 제목 맨 앞('[부산] …')이나 괄호 속('… (서울)')의 지명만 본다 ('서울대학교' 같은 이름 속 지명은 빼려고)
     bracketed = " ".join(re.findall(r"[\[\(（]\s*([가-힣]{2,8})\s*[\]\)）]", title))
     found = _sidos(tags) or _sidos(title[:6]) or _sidos(bracketed)
-    if "전국" in tags:
+    if "전국" in tags or len(found) >= 10:  # 전국 공고는 해시태그에 17개 시·도가 다 붙어 온다
         return "전국"
     return ",".join(sorted(found))
 
@@ -269,6 +273,12 @@ class SupportStore:
         self.conn.executemany("UPDATE support_notices SET reported_at = ? WHERE notice_id = ?", [(ts, i) for i in ids])
 
 
+def unrelated_word(s: Support, words: list[str]) -> str:
+    """우리 업종(교육·IT 서비스·컨설팅)과 관계없는 공고면 걸린 낱말 (config/camp.yaml support.exclude)."""
+    text = f"{s.title} {s.category}"
+    return next((w for w in words if w and w in text), "")
+
+
 @dataclass
 class SupportOutcome:
     scanned: dict
@@ -279,7 +289,8 @@ class SupportOutcome:
 
 
 def collect_support(conn: sqlite3.Connection, now: datetime, http: Http | None = None,
-                    profile: Profile | None = None, fetchers: dict | None = None) -> SupportOutcome:
+                    profile: Profile | None = None, fetchers: dict | None = None,
+                    exclude: list[str] | None = None) -> SupportOutcome:
     """K-Startup·기업마당을 읽어 저장·판정하고, 아직 안 알린 것 중 메일에 넣을 것을 돌려준다.
 
     fetchers: 시험용 {source: callable() -> list[Support]}. 없으면 환경변수 키로 실제 API 를 부른다."""
@@ -322,6 +333,9 @@ def collect_support(conn: sqlite3.Connection, now: datetime, http: Http | None =
                 Notice(title=s.title, regions=s.regions, target=s.target, target_detail=s.target_detail,
                        years=s.years, ages=s.ages), profile, today)
             s.verdict, s.reasons, s.fit = verdict, ", ".join(reasons), fit
+            word = unrelated_word(s, exclude or [])
+            if word:
+                s.verdict, s.reasons, s.fit = CANNOT, f"우리 업종과 무관 ({word})", False
             store.save(s, now)
     conn.commit()
     pending = store.unreported(today)

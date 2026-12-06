@@ -143,7 +143,7 @@ def support_config(tmp_path):
     data = yaml.safe_load((d / "camp.yaml").read_text(encoding="utf-8"))
     data["s2b"]["enabled"] = False
     data["agencies"]["enabled"] = False
-    data["support"] = {"enabled": True}
+    data["support"]["enabled"] = True  # 업종 제외 낱말(exclude)은 실제 설정 그대로
     (d / "camp.yaml").write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
     return d
 
@@ -284,3 +284,51 @@ def test_events_get_their_own_mail_section(support_config, tmp_path, monkeypatch
     html = sent[0].get_body(("html",)).get_content()
     assert "참여 가능한 교육·행사 (1)" in html and "지원사업 (" in html
     assert html.index("지원사업 (") < html.index("참여 가능한 교육·행사")
+
+
+# 12/6 기업마당 실제 응답 첫 줄 (공개 공고 정보, 일부 줄임)
+REAL_BIZINFO = {"jsonArray": [
+    {"trgetNm": "소상공인", "hashtags": "경영,전남광주,소살공인,전남광주통합특별시,2026,임차소상공인,카드수수료,광산구",
+     "pblancNm": "[전남광주] 광산구 2026년 임차 소상공인 카드수수료 지원사업 공고", "pblancId": "PBLN_000000000128272",
+     "pblancUrl": "https://www.bizinfo.go.kr/sii/siia/selectSIIA200Detail.do?pblancId=PBLN_000000000128272",
+     "jrsdInsttNm": "전남광주통합특별시", "excInsttNm": "기초자치단체", "pldirSportRealmLclasCodeNm": "경영",
+     "reqstBeginEndDe": "2026-03-03 ~ 2026-12-31", "bsnsSumryCn": "<p>소상공인 기본법 …</p>"},
+    {"trgetNm": "중소기업", "pblancNm": "2026년 2차 해외 온라인 플랫폼 판로지원 사업 참여 소상공인 통합 공고",
+     "pblancId": "PBLN_2", "hashtags": "강원,경기,경남,경북,광주,대구,대전,부산,서울,세종,울산,인천,전남,전북,제주,충남,충북",
+     "reqstBeginEndDe": "2026-11-20 ~ 2026-12-08", "pldirSportRealmLclasCodeNm": "내수"},
+]}
+REAL_EVENT = {"jsonArray": [
+    {"orginlUrlAdres": "https://www.ggic.kr/pages/community/?category=notice", "hashtags": "인력,경북,중소기업,교육,AI",
+     "nttNm": "[경북] 근로자 평생학습 비학위과정 AI를 활용한 디지털 리터러시 실무 역량 강화", "registDe": "20261204",
+     "eventBeginEndDe": "20261208 ~ 20261208", "rceptPd": "~ 2026-12-07", "pldirSportRealmLclasCodeNm": "인력",
+     "areaNm": "경북", "eventInfoTyNm": "교육", "originEngnNm": "경북경산산학융합원",
+     "eventInfoId": "EVEN_000000000069952", "bizinfoUrl": "/web/lay1/bbs/S1T122C127/AX/210/view.do?eventInfoId=EVEN_000000000069952"},
+]}
+
+
+def test_real_bizinfo_fields():
+    from edu_bid_alert.support import SOURCE_EVENT
+
+    a, b = parse_bizinfo(REAL_BIZINFO)
+    assert (a.notice_id, a.regions, a.end, a.category) == ("BI-PBLN_000000000128272", "광주,전남", date(2026, 12, 31), "경영")
+    assert a.url.endswith("PBLN_000000000128272") and a.org == "전남광주통합특별시"
+    assert b.regions == "전국"  # 해시태그에 17개 시·도가 다 있으면 전국
+    assert judge(Notice(title=b.title, regions=b.regions), PROFILE, TODAY)[1][0] == "지역 맞음"
+    (e,) = parse_bizinfo(REAL_EVENT, SOURCE_EVENT, "EV")
+    assert (e.notice_id, e.regions, e.end, e.org) == ("EV-EVEN_000000000069952", "경북", date(2026, 12, 7),
+                                                      "경북경산산학융합원")  # 마감은 접수기간(rceptPd) 끝
+    assert e.category == "교육 · 인력" and e.url.startswith("https://www.bizinfo.go.kr/web/")
+
+
+def test_unrelated_industries_are_left_out(support_config, tmp_path):
+    rows = [Support(notice_id="BI-1", source=SOURCE_BIZINFO, title="[부산] 강서구 2027년 청년어촌정착지원 신청 공고",
+                    regions="부산", end=date(2026, 12, 14)),
+            Support(notice_id="BI-2", source=SOURCE_BIZINFO, title="[부산] 소상공인 에너지바우처 지급 시행 공고",
+                    regions="부산", end=date(2026, 12, 15)),
+            Support(notice_id="BI-3", source=SOURCE_BIZINFO, title="2026년 4차 소상공인 온라인 홍보 지원사업 참여기업 모집",
+                    regions="전국", end=date(2026, 12, 10))]
+    out = run_camp(db_path=tmp_path / "bids.db", send_mail=False, config_dir=support_config, now=NOW, client=NoG2B(),
+                   support_fetchers={SOURCE_BIZINFO: lambda: rows})
+    assert {s.notice_id for s in out.support.new} == {"BI-2", "BI-3"}  # 어촌은 업종 무관으로 빠짐
+    assert [s.fit for s in out.support.new if s.notice_id == "BI-3"] == [True]  # '온라인' → ★
+    assert out.support.cannot == 1

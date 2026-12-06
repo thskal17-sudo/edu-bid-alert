@@ -38,9 +38,10 @@ SIDO = {
     "전북": "전북", "전라북도": "전북", "전북특별자치도": "전북", "전남": "전남", "전라남도": "전남",
     "경북": "경북", "경상북도": "경북", "경남": "경남", "경상남도": "경남", "제주": "제주",
 }
-# 우리 회사와 잘 맞는 지원사업 (메일에서 ★ 표시)
-FIT_WORDS = ("1인", "창조기업", "플랫폼", "온라인", "디지털", "교육", "강사", "소상공인", "청년", "창업", "콘텐츠",
-             "지식서비스", "사회적")
+# 우리 회사와 잘 맞는 지원사업 (메일에서 ★ 표시, 제목에 있을 때만).
+# 12/6 첫 시험에서 '청년·창업·소상공인'까지 넣으니 거의 모든 공고에 ★ 가 붙어 뺐다.
+FIT_WORDS = ("1인", "창조기업", "플랫폼", "온라인", "디지털 전환", "교육", "강사", "콘텐츠", "지식서비스", "진로",
+             "에듀", "AI 활용", "마케팅")
 
 
 @dataclass
@@ -107,7 +108,7 @@ def _sidos(text: str) -> set[str]:
 def judge(n: Notice, p: Profile | None, today: date) -> tuple[str, list[str], bool]:
     """(판정, 이유들, 우리와 잘 맞음)."""
     text = " ".join([n.title, n.target, n.target_detail])
-    fit = any(w in text for w in FIT_WORDS)
+    fit = any(w in n.title for w in FIT_WORDS)
     if p is None:
         return CHECK, ["회사 정보(COMPANY_PROFILE) 없음"], fit
     why: list[str] = []
@@ -116,7 +117,7 @@ def judge(n: Notice, p: Profile | None, today: date) -> tuple[str, list[str], bo
     # 지역: '전국' 이거나 우리 시·도가 있으면 됨. 다른 시·도만 있으면 못 냄
     region_text = n.regions or ""
     sidos = _sidos(region_text) | (_sidos(n.title) if not region_text else set())
-    if "전국" in region_text or (p.region and p.region in sidos):
+    if "전국" in region_text or len(sidos) >= 10 or (p.region and p.region in sidos):
         why.append("지역 맞음")
     elif sidos:
         bad.append(f"지역 {'·'.join(sorted(sidos))} 한정")
