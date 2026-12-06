@@ -69,3 +69,5 @@ def _offline_support(monkeypatch):
     monkeypatch.delenv("BIZINFO_API_KEY", raising=False)
     monkeypatch.setattr(support, "fetch_kstartup", lambda *a, **k: [])
     monkeypatch.setattr(support, "fetch_bizinfo", lambda *a, **k: [])
+    monkeypatch.setattr(support, "fetch_bizinfo_events", lambda *a, **k: [])
+    monkeypatch.delenv("BIZINFO_EVENT_API_KEY", raising=False)

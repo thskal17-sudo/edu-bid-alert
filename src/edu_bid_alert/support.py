@@ -32,8 +32,10 @@ log = logging.getLogger(__name__)
 
 KSTARTUP_URL = "https://apis.data.go.kr/B552735/kisedKstartupService01/getAnnouncementInformation01"
 BIZINFO_URL = "https://www.bizinfo.go.kr/uss/rss/bizinfoApi.do"
+BIZINFO_EVENT_URL = "https://www.bizinfo.go.kr/uss/rss/bizinfoEventApi.do"  # 행사정보 API (교육·세미나·전시회)
 SOURCE_KSTARTUP = "K-Startup"
 SOURCE_BIZINFO = "기업마당"
+SOURCE_EVENT = "기업마당 행사"
 MAIL_LIMIT = 40  # 메일에 보여 줄 최대 건수 (나머지는 '외 N건')
 
 SCHEMA = """
@@ -127,8 +129,16 @@ def _data_go_kr_error(text: str) -> str | None:
 def fetch_kstartup(http: Http, key: str, max_pages: int = 10) -> list[Support]:
     rows: list[Support] = []
     for page in range(1, max_pages + 1):
-        resp = http.get(KSTARTUP_URL, params={"ServiceKey": key, "page": page, "perPage": 100,
-                                              "returnType": "json", "rcrt_prgs_yn": "Y"})
+        try:
+            resp = http.get(KSTARTUP_URL, params={"ServiceKey": key, "page": page, "perPage": 100,
+                                                  "returnType": "json", "rcrt_prgs_yn": "Y"})
+        except requests.HTTPError as exc:
+            body = exc.response.content.decode("utf-8", errors="replace") if exc.response is not None else ""
+            status = exc.response.status_code if exc.response is not None else "?"
+            why = _data_go_kr_error(body) or re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()[:150]
+            hint = (" — 활용신청 승인이 서버에 반영되기까지 1~2시간 걸릴 수 있어요. 계속되면 활용신청 현황을 확인해 주세요"
+                    if status in (401, 403) else "")
+            raise RuntimeError(f"K-Startup API 거절 (HTTP {status}): {why or '이유 없음'}{hint}") from None
         text = resp.content.decode("utf-8", errors="replace")
         err = _data_go_kr_error(text)
         if err:
@@ -147,28 +157,41 @@ def fetch_kstartup(http: Http, key: str, max_pages: int = 10) -> list[Support]:
 # ---------------------------------------------------------------- 기업마당
 
 
-def parse_bizinfo(payload: dict) -> list[Support]:
+def _first_named(it: dict) -> str:
+    """칸 이름을 모를 때: 이름이 'Nm' 으로 끝나는 칸 중 가장 긴 값 (공고명·행사명)."""
+    names = [str(v) for k, v in it.items() if k.endswith("Nm") and v and not k.endswith("InsttNm")]
+    return max(names, key=len) if names else ""
+
+
+def parse_bizinfo(payload: dict, source: str = SOURCE_BIZINFO, prefix: str = "BI") -> list[Support]:
+    """기업마당 지원사업정보·행사정보 응답. 칸 이름은 공식 문서로 확인하지 못해서 후보를 넓게 본다."""
     items = payload.get("jsonArray")
     if items is None:
-        raise RuntimeError(f"기업마당 응답 모양이 다름: {str(payload)[:200]}")
+        raise RuntimeError(f"{source} 응답 모양이 다름: {str(payload)[:200]}")
     if isinstance(items, dict):
         items = items.get("item") or [items]
     out = []
     for it in items:
-        title = _s(it, "pblancNm", "title")
+        if not isinstance(it, dict):
+            continue
+        title = _s(it, "pblancNm", "eventNm", "eventInfoNm", "title", "nm") or _first_named(it)
         if not title:
             continue
-        period = _s(it, "reqstBeginEndDe", "reqstDt")
+        period = _s(it, "reqstBeginEndDe", "reqstDt", "eventBeginEndDe", "eventBeginEndDt", "eventDe", "eventDt")
+        if not period:
+            period = " ".join(str(v) for k, v in it.items() if re.search(r"(De|Dt|Date)$", k) and v)
         dates = re.findall(r"\d{4}[-./]?\d{2}[-./]?\d{2}", period)
         tags = _s(it, "hashtags", "hashTags")
+        key = _s(it, "pblancId", "eventInfoId", "eventId", "seq", "id") or title
         out.append(Support(
-            notice_id=f"BI-{_s(it, 'pblancId', 'seq') or title}", source=SOURCE_BIZINFO, title=title,
-            org=_s(it, "jrsdInsttNm", "author", "excInsttNm"),
-            category=_s(it, "pldirSportRealmLclasCodeNm", "lcategory"),
-            regions=_bizinfo_regions(tags, title), target=_s(it, "trgetNm"),
-            target_detail=re.sub(r"<[^>]+>", " ", _s(it, "bsnsSumryCn", "description"))[:300],
+            notice_id=f"{prefix}-{key}", source=source, title=title,
+            org=_s(it, "jrsdInsttNm", "excInsttNm", "author", "orgNm", "hostNm"),
+            category=_s(it, "pldirSportRealmLclasCodeNm", "lcategory", "eventSeNm", "category"),
+            regions=_bizinfo_regions(" ".join([tags, _s(it, "areaNm", "eventPlace", "place")]), title),
+            target=_s(it, "trgetNm", "target"),
+            target_detail=re.sub(r"<[^>]+>", " ", _s(it, "bsnsSumryCn", "eventCn", "description"))[:300],
             start=_ymd(dates[0]) if dates else None, end=_ymd(dates[-1]) if dates else None,
-            url=_bizinfo_url(_s(it, "pblancUrl", "link")),
+            url=_bizinfo_url(_s(it, "pblancUrl", "eventUrl", "detailUrl", "link", "url")),
         ))
     return out
 
@@ -181,22 +204,32 @@ def _bizinfo_regions(tags: str, title: str) -> str:
     """해시태그에 시·도 이름이 있으면 그것, 제목이 '[부산]' 처럼 시작하면 그것, 없으면 빈칸(확인 필요)."""
     from .eligibility import _sidos
 
-    found = _sidos(tags) or _sidos(title[:12])
+    # 제목 맨 앞('[부산] …')이나 괄호 속('… (서울)')의 지명만 본다 ('서울대학교' 같은 이름 속 지명은 빼려고)
+    bracketed = " ".join(re.findall(r"[\[\(（]\s*([가-힣]{2,8})\s*[\]\)）]", title))
+    found = _sidos(tags) or _sidos(title[:6]) or _sidos(bracketed)
     if "전국" in tags:
         return "전국"
     return ",".join(sorted(found))
 
 
-def fetch_bizinfo(http: Http, key: str, count: int = 300) -> list[Support]:
-    resp = http.get(BIZINFO_URL, params={"crtfcKey": key, "dataType": "json", "searchCnt": count})
+def fetch_bizinfo(http: Http, key: str, count: int = 300, url: str = BIZINFO_URL,
+                  source: str = SOURCE_BIZINFO, prefix: str = "BI") -> list[Support]:
+    resp = http.get(url, params={"crtfcKey": key, "dataType": "json", "searchCnt": count})
     payload = json.loads(resp.content.decode("utf-8", errors="replace"))
     if payload.get("reqErr"):
-        raise RuntimeError(f"기업마당 API 오류: {payload['reqErr']}")
+        raise RuntimeError(f"{source} API 오류: {payload['reqErr']}")
     items = payload.get("jsonArray")
-    if isinstance(items, list) and items:
-        # 칸 이름을 공식 문서로 확인하지 못했으므로 실제 응답의 칸 이름을 실행 기록에 남긴다
-        log.info("기업마당 응답 칸: %s", sorted(items[0].keys()))
-    return parse_bizinfo(payload)
+    if isinstance(items, dict):
+        items = items.get("item") or [items]
+    if isinstance(items, list) and items and isinstance(items[0], dict):
+        # 칸 이름을 공식 문서로 확인하지 못했으므로 실제 응답의 첫 줄(공개 공고 정보)을 실행 기록에 남긴다
+        sample = {k: (str(v)[:60] if v is not None else None) for k, v in items[0].items()}
+        log.info("%s 응답 %d건, 첫 줄 칸: %s", source, len(items), json.dumps(sample, ensure_ascii=False))
+    return parse_bizinfo(payload, source, prefix)
+
+
+def fetch_bizinfo_events(http: Http, key: str, count: int = 300) -> list[Support]:
+    return fetch_bizinfo(http, key, count, url=BIZINFO_EVENT_URL, source=SOURCE_EVENT, prefix="EV")
 
 
 # ---------------------------------------------------------------- 저장·판정
@@ -254,6 +287,7 @@ def collect_support(conn: sqlite3.Connection, now: datetime, http: Http | None =
     store = SupportStore(conn)
     today = now.replace(tzinfo=None).date()
     profile = profile if profile is not None else load_profile()
+    log.info("지원사업 판정용 회사 정보: %s", "있음" if profile is not None else "없음 (모두 '확인 필요')")
     if fetchers is None:
         http = http or Http(min_interval=0.5, max_seconds=60, kr_proxy="")
         fetchers = {}
@@ -265,6 +299,9 @@ def collect_support(conn: sqlite3.Connection, now: datetime, http: Http | None =
         biz_key = os.environ.get("BIZINFO_API_KEY", "").strip()
         if biz_key:
             fetchers[SOURCE_BIZINFO] = lambda: fetch_bizinfo(http, biz_key)
+        event_key = os.environ.get("BIZINFO_EVENT_API_KEY", "").strip() or biz_key
+        if event_key:
+            fetchers[SOURCE_EVENT] = lambda: fetch_bizinfo_events(http, event_key)
     scanned: dict = {}
     errors: list[str] = []
     for source, fetch in fetchers.items():
@@ -311,14 +348,12 @@ def mark_reported(conn: sqlite3.Connection, out: SupportOutcome, now: datetime, 
 # ---------------------------------------------------------------- 메일
 
 
-def support_html(out: SupportOutcome, today: date) -> str:
-    if not out.new and not out.errors:
-        return ""
+def _rows_html(items: list[Support], today: date) -> str:
     th = "style='background:#5b3a8c;color:#fff;padding:4px 8px;text-align:left;white-space:nowrap'"
     td = "style='border-top:1px solid #ddd;padding:6px 8px;vertical-align:top'"
     color = {CAN: "#15803d", CHECK: "#b45309"}
     rows = []
-    for s in out.new[:MAIL_LIMIT]:
+    for s in items:
         left = (s.end - today).days if s.end else None
         close = "원문확인" if s.end is None else (f"D-{left}" if left > 0 else "D-day") + \
             f"<br><span style='color:#888;font-size:12px'>{s.end:%m/%d}</span>"
@@ -334,26 +369,41 @@ def support_html(out: SupportOutcome, today: date) -> str:
             f"{escape(s.reasons)}</span></td>"
             "</tr>"
         )
-    more = len(out.new) - MAIL_LIMIT
-    parts = [
-        f"<h3 style='margin:22px 0 4px'>지원사업 ({len(out.new)})</h3>",
-        "<p style='margin:0 0 6px;color:#555'>K-Startup·기업마당 새 공고 중 우리 회사가 "
-        "<b style='color:#15803d'>낼 수 있음</b> 또는 <b style='color:#b45309'>확인 필요</b>인 것. "
-        "<b style='color:#c2410c'>★</b> 는 1인·플랫폼·교육·소상공인·청년 창업 등 우리와 잘 맞는 공고"
-        + (f" · 지역·업력·대상이 안 맞아 뺀 공고 {out.cannot}건" if out.cannot else "") + "</p>",
-    ]
+    return (
+        "<table cellspacing='0' style='border-collapse:collapse;border:1px solid #ddd'>"
+        f"<tr><th {th}>판정</th><th {th}>마감</th><th {th}>제목</th><th {th}>지역 · 이유</th></tr>"
+        + "".join(rows) + "</table>"
+    )
+
+
+def support_html(out: SupportOutcome, today: date) -> str:
+    if not out.new and not out.errors:
+        return ""
+    shown = out.new[:MAIL_LIMIT]
+    programs = [s for s in shown if s.source != SOURCE_EVENT]
+    events = [s for s in shown if s.source == SOURCE_EVENT]
+    legend = ("<b style='color:#15803d'>낼 수 있음</b> 또는 <b style='color:#b45309'>확인 필요</b>인 것만. "
+              "<b style='color:#c2410c'>★</b> 는 1인·플랫폼·교육·소상공인·청년 창업 등 우리와 잘 맞는 것")
+    parts = []
     if out.profile_missing:
         parts.append("<p style='color:#b45309'>회사 정보(COMPANY_PROFILE)가 없어 모두 '확인 필요'로 넣었습니다.</p>")
-    if rows:
-        parts.append(
-            "<table cellspacing='0' style='border-collapse:collapse;border:1px solid #ddd'>"
-            f"<tr><th {th}>판정</th><th {th}>마감</th><th {th}>공고명</th><th {th}>지역 · 이유</th></tr>"
-            + "".join(rows) + "</table>"
-        )
-    if more > 0:
-        parts.append(f"<p style='color:#555'>외 {more}건은 다음 메일에서 이어서 보여 드려요.</p>")
+    if programs:
+        parts.append(f"<h3 style='margin:22px 0 4px'>지원사업 ({len(programs)})</h3>"
+                     f"<p style='margin:0 0 6px;color:#555'>K-Startup·기업마당 새 지원사업 공고 중 {legend}</p>"
+                     + _rows_html(programs, today))
+    if events:
+        parts.append(f"<h3 style='margin:22px 0 4px'>참여 가능한 교육·행사 ({len(events)})</h3>"
+                     f"<p style='margin:0 0 6px;color:#555'>기업마당 행사정보(교육·세미나·전시회) 새 글 중 {legend}</p>"
+                     + _rows_html(events, today))
+    notes = []
+    if out.cannot:
+        notes.append(f"지역·업력·대상이 안 맞아 뺀 것 {out.cannot}건")
+    if len(out.new) > MAIL_LIMIT:
+        notes.append(f"외 {len(out.new) - MAIL_LIMIT}건은 다음 메일에서 이어서 보여 드려요")
+    if notes:
+        parts.append("<p style='color:#555'>" + " · ".join(notes) + "</p>")
     if out.errors:
-        parts.append("<p style='color:#b45309'>⚠ 지원사업을 읽지 못한 곳: " + escape(" / ".join(out.errors)) + "</p>")
+        parts.append("<p style='color:#b45309'>⚠ 지원사업·행사를 읽지 못한 곳: " + escape(" / ".join(out.errors)) + "</p>")
     return "".join(parts)
 
 

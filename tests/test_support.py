@@ -234,3 +234,53 @@ def test_mail_shows_at_most_limit_and_rest_next_time(support_config, tmp_path, m
                     now=datetime(2026, 12, 6, 2, 23, tzinfo=KST), client=NoG2B(),
                     support_fetchers={SOURCE_KSTARTUP: lambda: rows})
     assert len(sent) == 2 and len(out2.support.new) == 2  # 첫 메일에 1건, 나머지 2건은 다음 메일에
+
+
+def test_parse_events_with_unknown_field_names():
+    """행사정보 API 칸 이름은 아직 공식 문서로 확인 못 함 → 'Nm' 으로 끝나는 칸·날짜 칸으로 읽는다."""
+    from edu_bid_alert.support import SOURCE_EVENT
+
+    payload = {"jsonArray": [{"eventInfoId": "EVEN_1", "eventInfoNm": "부산 소상공인 온라인 마케팅 교육",
+                              "jrsdInsttNm": "부산경제진흥원", "eventBeginEndDt": "2026-12-10 ~ 2026-12-11",
+                              "hashtags": "부산,교육"},
+                             {"someId": "X2", "weirdTitleNm": "AI 활용 세미나 (서울)", "endDe": "20261220"}]}
+    rows = parse_bizinfo(payload, SOURCE_EVENT, "EV")
+    assert [(r.notice_id, r.title, r.regions, r.end) for r in rows] == [
+        ("EV-EVEN_1", "부산 소상공인 온라인 마케팅 교육", "부산", date(2026, 12, 11)),
+        ("EV-AI 활용 세미나 (서울)", "AI 활용 세미나 (서울)", "서울", date(2026, 12, 20)),
+    ]
+
+
+def test_kstartup_refusal_shows_reason(monkeypatch):
+    import requests
+
+    monkeypatch.undo()  # conftest 가 막아 둔 실제 fetch_kstartup 을 쓴다 (접속은 아래 가짜가 받음)
+
+    from edu_bid_alert.support import fetch_kstartup
+
+    class Refusing:
+        def get(self, url, params=None):
+            resp = requests.Response()
+            resp.status_code = 403
+            resp._content = b"<html>Forbidden</html>"
+            raise requests.HTTPError(response=resp)
+
+    with pytest.raises(RuntimeError) as err:
+        fetch_kstartup(Refusing(), "key")
+    assert "HTTP 403" in str(err.value) and "1~2시간" in str(err.value)
+
+
+def test_events_get_their_own_mail_section(support_config, tmp_path, monkeypatch):
+    from edu_bid_alert.support import SOURCE_EVENT
+
+    sent = []
+    monkeypatch.setattr("edu_bid_alert.mailer.MailConfig.from_env",
+                        classmethod(lambda cls: MailConfig("me@x.com", "pw", ["me@x.com"])))
+    monkeypatch.setattr("edu_bid_alert.mailer.send", lambda cfg, msg: sent.append(msg))
+    events = [Support(notice_id="EV-1", source=SOURCE_EVENT, title="부산 1인 창조기업 마케팅 교육", regions="부산",
+                      end=date(2026, 12, 12))]
+    run_camp(db_path=tmp_path / "bids.db", send_mail=True, config_dir=support_config, now=NOW, client=NoG2B(),
+             support_fetchers={SOURCE_KSTARTUP: lambda: parse_kstartup(KSTARTUP_PAYLOAD), SOURCE_EVENT: lambda: events})
+    html = sent[0].get_body(("html",)).get_content()
+    assert "참여 가능한 교육·행사 (1)" in html and "지원사업 (" in html
+    assert html.index("지원사업 (") < html.index("참여 가능한 교육·행사")
