@@ -114,6 +114,7 @@ class CampConfig:
     edu_exclude: list[str] = field(default_factory=list)
     s2b: dict = field(default_factory=dict)
     agencies: dict = field(default_factory=dict)
+    support: dict = field(default_factory=dict)
 
 
 def load_camp_config(config_dir: Path = DEFAULT_CONFIG_DIR) -> CampConfig:
@@ -134,6 +135,7 @@ def load_camp_config(config_dir: Path = DEFAULT_CONFIG_DIR) -> CampConfig:
         edu_exclude=[str(w) for w in (data.get("education") or {}).get("exclude", [])],
         s2b=dict(data.get("s2b") or {}),
         agencies=dict(data.get("agencies") or {}),
+        support=dict(data.get("support") or {}),
     )
 
 
@@ -526,6 +528,7 @@ class CampOutcome:
     agency_matched: int = 0
     agency_calls: int = 0
     errors: list[str] = field(default_factory=list)  # 수집이 실패한 곳 (메일 아래에 표시)
+    support: object = None  # support.SupportOutcome (지원사업 수집을 켰을 때)
     mailed: bool = False
 
 
@@ -597,6 +600,7 @@ def run_camp(
     recheck: bool = False,
     s2b_client=None,
     agency_client=None,
+    support_fetchers: dict | None = None,
 ) -> CampOutcome:
     """recheck: 아직 메일로 알리지 않은 공고의 참가가능지역을 저장된 값 대신 다시 조회한다.
 
@@ -662,7 +666,19 @@ def run_camp(
             and topic_of(b.title, cfg)
         ]
 
-        if send_mail and out.new:
+        if cfg.support.get("enabled"):
+            from . import support
+
+            # 지원사업(K-Startup·기업마당)은 입찰과 따로 모으고, 실패해도 입찰 메일은 보낸다
+            out.support = support.collect_support(store.conn, now, fetchers=support_fetchers,
+                                                  exclude=[str(w) for w in cfg.support.get("exclude") or []])
+            diag["support"] = {"scanned": out.support.scanned, "new": len(out.support.new),
+                               "cannot": out.support.cannot, "errors": out.support.errors}
+            store.log_run(out, diag)
+            store.commit()
+
+        has_support = bool(out.support is not None and out.support.new)
+        if send_mail and (out.new or has_support):
             from .mailer import MailConfig, build_message, send
 
             mail_cfg = MailConfig.from_env()
@@ -672,6 +688,10 @@ def run_camp(
             send(mail_cfg, msg)
             store.mark_reported([b.bid_no for b in out.new], now_kst())
             store.commit()
+            if out.support is not None:
+                from . import support
+
+                support.mark_reported(store.conn, out.support, now_kst())
             out.mailed = True
         return out
     finally:
@@ -688,10 +708,14 @@ def _count(bids: list[Bid], tier: str) -> int:
 def camp_subject(out: CampOutcome) -> str:
     d = out.now.date()
     day = f"{d.month}/{d.day}({WEEKDAYS[d.weekday()]})"
-    return (
+    subject = (
         f"[캠프·교육 수주] {day} 바로지원 {_count(out.new, TIER_GO)}건 · 검토 {_count(out.new, TIER_REVIEW)}건"
         f" · 참고 {_count(out.new, TIER_REF)}건"
     )
+    if out.support is not None and out.support.new:
+        can = sum(1 for s in out.support.new if s.verdict == "낼 수 있음")
+        subject += f" · 지원사업 {len(out.support.new)}건(낼 수 있음 {can})"
+    return subject
 
 
 def _money(b: Bid) -> str:
@@ -776,6 +800,10 @@ def camp_html(out: CampOutcome, cfg: CampConfig) -> str:
         parts.append(
             f"<p style='color:#b45309'>참가 가능 범위를 읽지 못한 공고 {out.region_errors}건은 '검토'로 넣었습니다.</p>"
         )
+    if out.support is not None:
+        from .support import support_html
+
+        parts.append(support_html(out.support, out.now.replace(tzinfo=None).date()))
     if out.errors:
         parts.append(
             "<p style='color:#b45309'>⚠ 이번에 읽지 못한 곳: " + escape(" / ".join(out.errors))
@@ -787,7 +815,9 @@ def camp_html(out: CampOutcome, cfg: CampConfig) -> str:
         f" {out.s2b_matched}건"
         + (f", 기관 게시판 글 {out.agency_scanned:,}건 중 {out.agency_matched}건" if cfg.agencies.get("enabled") else "")
         + "이 키워드에 맞았습니다."
-        " 키워드는 config/camp.yaml 에서 바꿀 수 있습니다. 이 메일은 GitHub Actions 에서 자동 발송됩니다.</p></div>"
+        + ("".join(f" {k} 지원사업 {v:,}건을 읽었습니다." for k, v in out.support.scanned.items())
+           if out.support is not None else "")
+        + " 키워드는 config/camp.yaml 에서 바꿀 수 있습니다. 이 메일은 GitHub Actions 에서 자동 발송됩니다.</p></div>"
     )
     return "".join(parts)
 
@@ -801,6 +831,10 @@ def _sources_label(cfg: CampConfig) -> str:
 
 def camp_text(out: CampOutcome) -> str:
     lines = [camp_subject(out), ""]
+    if out.support is not None and out.support.new:
+        from .support import support_text
+
+        lines += [support_text(out.support), ""]
     for b in out.new:
         close = f"{b.close_at:%m/%d %H:%M}" if b.close_at else "원문확인"
         price = f"{b.price:,}원" if b.price else "-"

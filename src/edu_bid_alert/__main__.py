@@ -38,6 +38,21 @@ def cmd_camp(args) -> int:
     if out.agency_calls:
         print(f"기관 입찰 게시판 글 {out.agency_scanned}건 · 키워드 일치 {out.agency_matched}건 · 요청 {out.agency_calls}회")
     print(f"새 공고 {len(out.new)}건")
+    sup = out.support
+    if sup is not None:
+        read = ", ".join(f"{k} {v}건" for k, v in sup.scanned.items()) or "읽은 곳 없음"
+        by = {}
+        for x in sup.new:
+            by[x.verdict] = by.get(x.verdict, 0) + 1
+        print(f"지원사업·행사: {read} · 새로 보일 것 {len(sup.new)}건 "
+              f"({', '.join(f'{k} {v}' for k, v in by.items()) or '없음'}) · 못 냄 {sup.cannot}건"
+              f"{' · 회사 정보 없음' if sup.profile_missing else ''}")
+        for err in sup.errors:
+            print(f"  ⚠ 지원사업 읽지 못함: {err}")
+        for x in sup.new[:30]:
+            end = f"{x.end:%m/%d}" if x.end else "원문확인"
+            print(f"  [{x.verdict}]{' ★' if x.fit else ''} ~{end} | {x.source} | {x.title} | {x.regions or '-'}"
+                  f" | {x.reasons}")
     for err in out.errors:
         print(f"  ⚠ 읽지 못함: {err}")
     if out.methods:
