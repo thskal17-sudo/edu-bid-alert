@@ -40,7 +40,7 @@ import yaml
 
 from .config import DEFAULT_CONFIG_DIR
 from .http import Http
-from .models import now_kst
+from .models import KST, now_kst
 
 log = logging.getLogger(__name__)
 
@@ -529,6 +529,7 @@ class CampOutcome:
     agency_calls: int = 0
     errors: list[str] = field(default_factory=list)  # 수집이 실패한 곳 (메일 아래에 표시)
     support: object = None  # support.SupportOutcome (지원사업 수집을 켰을 때)
+    held: bool = False  # 하루 한 통 규칙으로 이번엔 보내지 않고 다음 메일로 미룸
     mailed: bool = False
 
 
@@ -601,6 +602,7 @@ def run_camp(
     s2b_client=None,
     agency_client=None,
     support_fetchers: dict | None = None,
+    once_daily: bool = False,
 ) -> CampOutcome:
     """recheck: 아직 메일로 알리지 않은 공고의 참가가능지역을 저장된 값 대신 다시 조회한다.
 
@@ -678,6 +680,11 @@ def run_camp(
             store.commit()
 
         has_support = bool(out.support is not None and out.support.new)
+        if send_mail and once_daily and _mailed_today(store, now):
+            # 하루 한 통: 오늘(KST) 이미 보냈으면 모으기만 하고, 새 공고는 다음 날 아침 메일에 넣는다
+            log.info("오늘 메일을 이미 보냄 — 이번에 찾은 공고는 다음 메일에 넣습니다")
+            out.held = True
+            send_mail = False
         if send_mail and (out.new or has_support):
             from .mailer import MailConfig, build_message, send
 
@@ -686,16 +693,25 @@ def run_camp(
                 mail_cfg, camp_subject(out), camp_html(out, cfg), camp_text(out), None
             )
             send(mail_cfg, msg)
-            store.mark_reported([b.bid_no for b in out.new], now_kst())
+            store.mark_reported([b.bid_no for b in out.new], now)
             store.commit()
             if out.support is not None:
                 from . import support
 
-                support.mark_reported(store.conn, out.support, now_kst())
+                support.mark_reported(store.conn, out.support, now)
             out.mailed = True
         return out
     finally:
         store.close()
+
+
+def _mailed_today(store: "CampStore", now: datetime) -> bool:
+    """오늘(한국 날짜) 메일로 알린 입찰·지원사업이 있으면 True."""
+    day = now.astimezone(KST).date().isoformat() if now.tzinfo else now.date().isoformat()
+    q = "SELECT 1 FROM {} WHERE reported_at LIKE ? LIMIT 1"
+    tables = {r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    return any(store.conn.execute(q.format(t), (day + "%",)).fetchone()
+               for t in ("camp_bids", "support_notices") if t in tables)
 
 
 # ---------------------------------------------------------------- 메일
@@ -769,63 +785,18 @@ def _bid_table(title: str, note: str, bids: list[Bid], now: datetime) -> str:
 
 
 def camp_html(out: CampOutcome, cfg: CampConfig) -> str:
-    home = "·".join(cfg.home_regions)
-    small = f"{cfg.small_max // 10_000:,}만원"
-    parts = [
-        "<div style=\"font-family:'Malgun Gothic',sans-serif;font-size:14px;color:#222\">",
-        f"<h2 style='margin:0 0 8px'>캠프·교육 수주 공고 ({_sources_label(cfg)}) {out.now.date().isoformat()}</h2>",
-        f"<p>새 공고 <b>{len(out.new)}</b>건 (바로지원 {_count(out.new, TIER_GO)} · 검토 {_count(out.new, TIER_REVIEW)}"
-        f" · 참고 {_count(out.new, TIER_REF)})</p>",
-        "<p style='margin:0 0 6px;color:#555;font-size:13px'>표마다 진로·취업·창업 공고가 먼저, "
-        "<b style='color:#1f4e78'>[교육]</b> 표시는 그 밖의 교육 운영 공고입니다.</p>",
-    ]
-    by_tier = {t: [b for b in out.new if b.tier == t] for t in TIERS}
-    parts.append(_bid_table(
-        "★ 바로지원", f"{home} 또는 지역 제한 없음 + 수의계약이거나 추정가격 {small} 이하", by_tier[TIER_GO], out.now
-    ))
-    parts.append(_bid_table(
-        "검토", "참가 가능 지역이지만 금액이 큰 입찰, 참가지역을 읽지 못한 공고, 금액·마감을 읽지 못한 기관 입찰 (원문 확인)", by_tier[TIER_REVIEW],
-        out.now,
-    ))
-    parts.append(_bid_table(
-        "참고", "다른 지역 업체나 학교가 미리 정한 업체('지정 업체')만 낼 수 있는 공고. 과업·금액은 견적 기준으로, "
-        "지정 업체 공고를 낸 학교는 다음 학기 영업 대상으로 참고", by_tier[TIER_REF], out.now
-    ))
-    if out.closing_soon:
-        parts.append(_bid_table(
-            f"마감임박 (D-{cfg.closing_soon_days} 이내, 이미 알린 공고)", "지원 준비 중이면 마감 시각을 확인하세요.",
-            out.closing_soon, out.now,
-        ))
-    if out.region_errors:
-        parts.append(
-            f"<p style='color:#b45309'>참가 가능 범위를 읽지 못한 공고 {out.region_errors}건은 '검토'로 넣었습니다.</p>"
-        )
-    if out.support is not None:
-        from .support import support_html
+    """메일 본문 — 강사잇다 데일리 리포트 모양 (report.py)."""
+    from .report import report_html
 
-        parts.append(support_html(out.support, out.now.replace(tzinfo=None).date()))
-    if out.errors:
-        parts.append(
-            "<p style='color:#b45309'>⚠ 이번에 읽지 못한 곳: " + escape(" / ".join(out.errors))
-            + " — 다음 실행 때 다시 읽습니다.</p>"
-        )
-    parts.append(
-        "<p style='color:#888;font-size:12px;margin-top:16px'>"
-        f"나라장터 용역 공고 {out.scanned:,}건 중 {out.matched}건, S2B 학교 용역 견적 {out.s2b_scanned:,}건 중"
-        f" {out.s2b_matched}건"
-        + (f", 기관 게시판 글 {out.agency_scanned:,}건 중 {out.agency_matched}건" if cfg.agencies.get("enabled") else "")
-        + "이 키워드에 맞았습니다."
-        + ("".join(f" {k} 지원사업 {v:,}건을 읽었습니다." for k, v in out.support.scanned.items())
-           if out.support is not None else "")
-        + " 키워드는 config/camp.yaml 에서 바꿀 수 있습니다. 이 메일은 GitHub Actions 에서 자동 발송됩니다.</p></div>"
-    )
-    return "".join(parts)
+    return report_html(out, cfg, _sources_label(cfg))
 
 
 def _sources_label(cfg: CampConfig) -> str:
     names = ["나라장터"] + (["S2B"] if cfg.s2b.get("enabled") else [])
     if cfg.agencies.get("enabled") and cfg.agencies.get("boards"):
         names.append("기관 입찰")
+    if cfg.support.get("enabled"):
+        names.append("지원사업")
     return "·".join(names)
 
 

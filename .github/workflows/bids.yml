@@ -1,4 +1,4 @@
-name: 교육 입찰 수집 (나라장터·S2B·기관 입찰)
+name: 교육 입찰 수집 (나라장터·S2B·기관 입찰·지원사업)
 
 # 나라장터 용역 입찰공고, S2B 학교장터 견적요청, 국가 산하기관 자체 입찰(ALIO·한국과학창의재단 등) 중
 # 진로·취업·창업 캠프와 교육 운영 공고를 모아 새 공고가 있을 때만 메일로 보낸다.
@@ -7,11 +7,12 @@ on:
   schedule:
     # GitHub 예약 실행은 제시간을 보장하지 않는다 (2026-09 기준 3~4시간씩 밀림).
     # 밀려도 아침 전에 메일이 오도록 새벽으로 당기고, 통째로 빠지는 날에 대비해 한 번 더 잡는다.
-    # 두 번째 실행은 첫 실행 뒤에 새로 올라온 공고가 있을 때만 메일을 보낸다 (이미 알린 공고는 다시 안 보냄).
-    - cron: "23 17 * * *" # 02:23 KST
-    - cron: "23 20 * * *" # 05:23 KST (예비)
-    # S2B 학교 견적은 마감이 1~3일로 짧아서 낮에 한 번 더 본다 (새 공고가 있을 때만 메일)
-    - cron: "17 4 * * *" # 13:17 KST
+    # 12/6 대표님 요청: 메일은 하루 한 통(아침). 예비 실행은 그날 아직 메일을 못 보냈을 때만 보내고(--once-daily),
+    # 낮 실행은 모으기만 해서(--no-mail) 그때 찾은 공고는 다음 날 아침 메일에 들어간다.
+    - cron: "23 17 * * *" # 02:23 KST — 아침 메일
+    - cron: "23 20 * * *" # 05:23 KST — 예비 (오늘 메일이 아직 없을 때만 보냄)
+    # S2B 학교 견적은 마감이 1~3일로 짧아서 낮에 한 번 더 모은다 (메일은 다음 날 아침)
+    - cron: "17 4 * * *" # 13:17 KST — 모으기만
   workflow_dispatch:
     inputs:
       send_mail:
@@ -71,9 +72,12 @@ jobs:
           SEND_MAIL: ${{ github.event_name == 'schedule' || inputs.send_mail }}
           DAYS: ${{ inputs.days }}
           RECHECK: ${{ inputs.recheck }}
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
           args=""
           if [ "$SEND_MAIL" != "true" ]; then args="--no-mail"; fi
+          # 낮 예약(13:17)은 모으기만, 새벽 예약(02:23·05:23)은 하루 한 통
+          if [ "$SCHEDULE" = "17 4 * * *" ]; then args="--no-mail"; elif [ -n "$SCHEDULE" ]; then args="$args --once-daily"; fi
           if [ -n "$DAYS" ]; then args="$args --days $DAYS"; fi
           if [ "$RECHECK" = "true" ]; then args="$args --recheck"; fi
           python -m edu_bid_alert camp --db data/bids.db $args

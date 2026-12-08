@@ -26,6 +26,7 @@ def cmd_camp(args) -> int:
             config_dir=Path(args.config),
             lookback_days=args.days,
             recheck=args.recheck,
+            once_daily=args.once_daily,
         )
     except G2BError as exc:
         print(f"캠프·교육 수주 공고: {exc}")
@@ -67,7 +68,9 @@ def cmd_camp(args) -> int:
         print(f"마감임박 {len(out.closing_soon)}건")
     if out.region_errors:
         print(f"참가가능지역 조회 실패 {out.region_errors}건 ('검토'로 분류)")
-    if out.mailed:
+    if out.held:
+        print("메일: 오늘 이미 보내서 이번 공고는 다음 메일에 넣음 (하루 한 통)")
+    elif out.mailed:
         print("메일: 발송함")
     elif args.no_mail:
         print("메일: 발송 안 함 (--no-mail)")
@@ -126,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
     p_camp.add_argument("--no-mail", action="store_true", help="메일을 보내지 않음 (새 공고 표시도 유지)")
     p_camp.add_argument("--days", type=int, default=None, help="최근 며칠치 공고를 볼지 (기본: config/camp.yaml)")
     p_camp.add_argument("--recheck", action="store_true", help="아직 안 알린 공고의 참가가능지역을 다시 조회")
+    p_camp.add_argument("--once-daily", action="store_true",
+                        help="하루 한 통: 오늘 이미 메일을 보냈으면 모으기만 하고 새 공고는 다음 메일에 넣음")
     p_camp.set_defaults(func=cmd_camp)
 
     p_mail = sub.add_parser("send-test-mail", help="메일 설정 확인")

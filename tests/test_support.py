@@ -332,3 +332,36 @@ def test_unrelated_industries_are_left_out(support_config, tmp_path):
     assert {s.notice_id for s in out.support.new} == {"BI-2", "BI-3"}  # 어촌은 업종 무관으로 빠짐
     assert [s.fit for s in out.support.new if s.notice_id == "BI-3"] == [True]  # '온라인' → ★
     assert out.support.cannot == 1
+
+
+def test_once_daily_holds_second_mail_until_next_morning(support_config, tmp_path, monkeypatch):
+    """하루 한 통: 아침에 보냈으면 그날 뒤 실행(예비)은 모으기만, 새 공고는 다음 날 아침 메일로."""
+    sent = []
+    monkeypatch.setattr("edu_bid_alert.mailer.MailConfig.from_env",
+                        classmethod(lambda cls: MailConfig("me@x.com", "pw", ["me@x.com"])))
+    monkeypatch.setattr("edu_bid_alert.mailer.send", lambda cfg, msg: sent.append(msg))
+    db = tmp_path / "bids.db"
+    first = [Support(notice_id="BI-1", source=SOURCE_BIZINFO, title="부산 창업 교육 지원", regions="부산",
+                     end=date(2026, 12, 20))]
+    later = first + [Support(notice_id="BI-2", source=SOURCE_BIZINFO, title="부산 1인 창조기업 교육", regions="부산",
+                             end=date(2026, 12, 21))]
+    run = lambda now, rows: run_camp(db_path=db, send_mail=True, config_dir=support_config, now=now, client=NoG2B(),
+                                     support_fetchers={SOURCE_BIZINFO: lambda: rows}, once_daily=True)
+    run(datetime(2026, 12, 7, 2, 23, tzinfo=KST), first)  # 월 02:23 아침 메일
+    out = run(datetime(2026, 12, 7, 5, 23, tzinfo=KST), later)  # 같은 날 05:23 예비: 새 공고가 있어도 안 보냄
+    assert len(sent) == 1 and out.held and not out.mailed
+    out = run(datetime(2026, 12, 8, 2, 23, tzinfo=KST), later)  # 다음 날 아침에 넣어 보냄
+    assert len(sent) == 2 and [s.notice_id for s in out.support.new] == ["BI-2"]
+
+
+def test_report_mail_looks_like_gangsaitda_daily_report(support_config, tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr("edu_bid_alert.mailer.MailConfig.from_env",
+                        classmethod(lambda cls: MailConfig("me@x.com", "pw", ["me@x.com"])))
+    monkeypatch.setattr("edu_bid_alert.mailer.send", lambda cfg, msg: sent.append(msg))
+    run_camp(db_path=tmp_path / "bids.db", send_mail=True, config_dir=support_config, now=NOW, client=NoG2B(),
+             support_fetchers=fetchers())
+    html = sent[0].get_body(("html",)).get_content()
+    for part in ("DAILY REPORT", "교육 입찰·지원사업 데일리 리포트", "2026년 12월 5일 (토)", "★ 바로지원", "지원사업·교육",
+                 "3일 안 마감", "🎯 지원사업 (", "🔎 수집 현황", "오늘의 메모", "#e76310", "#173072"):
+        assert part in html, part

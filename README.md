@@ -7,6 +7,11 @@
 - 기록: 이 저장소 `state` 브랜치의 `bids.db` 안 `camp_bids` 표 (공고마다 한 줄, 등급·분야·마감·금액·주소)
   - Cowork 예약 작업 등 다른 곳에서 읽을 주소: `https://github.com/thskal17-sudo/edu-bid-alert/raw/state/bids.db`
 
+- 메일 모양: 강사잇다 데일리 리포트와 같은 '교육 입찰·지원사업 데일리 리포트' (`src/edu_bid_alert/report.py`,
+  예시 `docs/daily_report_sample.html`)
+- **메일은 하루 한 통 (2026-12-06~)**: 02:23 에 모아 보내고, 05:23 예비 실행은 그날 아직 메일이 없을 때만 보낸다.
+  13:17 낮 실행은 모으기만 하고 그때 찾은 공고는 다음 날 아침 메일에 들어간다 (`--once-daily`, `--no-mail`)
+
 ## 모으는 곳
 
 - **나라장터 용역 입찰공고** (조달청 API): 대학·공공기관·교육청의 큰 입찰
