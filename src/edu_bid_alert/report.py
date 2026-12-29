@@ -70,7 +70,9 @@ def _money(price: int | None, label: str) -> str:
 # ---------------------------------------------------------------- 입찰
 
 
-def _bid_rows(bids, today: date, limit: int = LIMIT) -> str:
+def _bid_rows(bids, today: date, limit: int = LIMIT, cfg=None) -> str:
+    from .camp import license_label
+
     rows = []
     for b in bids[:limit]:
         org = escape(b.demand_org or b.org)
@@ -80,6 +82,10 @@ def _bid_rows(bids, today: date, limit: int = LIMIT) -> str:
                if b.topic == "교육" else "")
         number = b.bid_no.removeprefix("S2B-")
         meta = f"{escape(b.source)} · {escape(b.method or '-')} · 공고번호 {escape(number)} · 참가지역 {escape(b.region_text)}"
+        lic = license_label(b, cfg) if cfg is not None else ""
+        if lic:
+            color = "#c0392b" if lic.endswith("내 업종 아님") else "#1a7f37" if lic.endswith("내 업종 맞음") else SUB
+            meta += f" · <span style='color:{color}'>{escape(lic)}</span>"
         label, left = _dday(b.close_at.date() if b.close_at else None, today)
         close = (_badge(label, left) + _small(f"{b.close_at:%m/%d %H:%M}")) if b.close_at else \
             "<span style='color:#8b95a1'>원문 확인</span>"
@@ -96,12 +102,12 @@ def _bid_rows(bids, today: date, limit: int = LIMIT) -> str:
     return _table(head, "".join(rows) + more)
 
 
-def _bid_section(title: str, note: str, bids, today: date, color: str = BRAND) -> str:
+def _bid_section(title: str, note: str, bids, today: date, color: str = BRAND, cfg=None) -> str:
     if not bids:
         return ""
     return _row(_section(f"{title} {len(bids)}건", color)
                 + f"<div style='font-size:12px;color:{SUB};padding:6px 6px 0'>{escape(note)}</div>"
-                + _bid_rows(bids, today))
+                + _bid_rows(bids, today, cfg=cfg))
 
 
 def _closing(bids, today: date) -> str:
@@ -271,11 +277,11 @@ def report_html(out, cfg, sources_label: str) -> str:
     if not out.new and not shown:
         parts.append(_row(f"<div style='color:{SUB};padding:8px 0'>오늘은 새로 알릴 공고가 없어요.</div>", 12))
     parts.append(_bid_section("★ 바로지원", f"{home} 또는 지역 제한 없음 + 수의계약이거나 추정가격 {small} 이하",
-                              by_tier["바로지원"], today, ACCENT))
+                              by_tier["바로지원"], today, ACCENT, cfg))
     parts.append(_bid_section("🔍 검토", "참가 가능하지만 금액이 큰 입찰, 참가지역·금액·마감을 읽지 못한 공고 (원문 확인)",
-                              by_tier["검토"], today))
+                              by_tier["검토"], today, cfg=cfg))
     parts.append(_bid_section("📎 참고", "다른 지역 업체나 학교가 미리 정한 업체('지정 업체')만 낼 수 있는 공고 — 견적 기준·영업 대상으로 참고",
-                              by_tier["참고"], today, SUB))
+                              by_tier["참고"], today, SUB, cfg))
     parts.append(_closing(out.closing_soon, today))
     legend = (f"<b style='color:{GREEN}'>낼 수 있음</b> · <b style='color:{ACCENT}'>확인 필요</b>만 보여요. "
               f"<b style='color:{ACCENT}'>★</b> 는 교육·1인·플랫폼·온라인·콘텐츠처럼 우리와 잘 맞는 것")

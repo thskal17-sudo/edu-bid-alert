@@ -342,3 +342,64 @@ def test_closing_soon_skips_bids_that_no_longer_match(tmp_path):
     out = run_camp(db_path=db, send_mail=False, config_dir=ROOT / "config",
                    now=datetime(2026, 10, 4, 7, 30, tzinfo=KST), client=FakeClient([]))
     assert [b.bid_no for b in out.closing_soon] == ["R1"]
+
+
+# ---------------------------------------------------------------- 업종(면허) 제한
+
+
+class LicenseClient(FakeClient):
+    def __init__(self, rows, licenses=None, fail_license=(), **kw):
+        super().__init__(rows, **kw)
+        self.license_map = licenses or {}
+        self.fail_license = set(fail_license)
+        self.license_calls = []
+
+    def licenses(self, bid_no, bid_ord):
+        self.calls += 1
+        self.license_calls.append(bid_no)
+        if bid_no in self.fail_license:
+            raise G2BError("오류")
+        return self.license_map.get(bid_no, [])
+
+
+def test_parse_licenses_reads_name_fields_and_order():
+    items = [
+        {"bidNtceNo": "R1", "bidNtceOrd": "000", "lcnsLmtNm": "행사대행업/1169"},
+        {"bidNtceNo": "R1", "bidNtceOrd": "000", "lcnsLmtNm": "", "permsnIndstrytyList": "학술연구용역/1164, 행사대행업/1169"},
+        {"bidNtceNo": "R1", "bidNtceOrd": "001", "lcnsLmtNm": "소프트웨어사업자/1468"},
+    ]
+    assert camp.parse_licenses(items, "000") == ["행사대행업/1169", "학술연구용역/1164"]
+    assert camp.parse_licenses([], "000") == []
+
+
+def test_license_label_with_and_without_my_licenses(cfg):
+    b = Bid("R1", "000", "성과공유회 운영", licenses=["행사대행업/1169"])
+    assert camp.license_label(b, cfg) == "업종 행사대행업/1169"  # 내 업종을 안 적으면 내용만
+    cfg.my_licenses = ["1169"]
+    assert camp.license_label(b, cfg).endswith("내 업종 맞음")
+    cfg.my_licenses = ["학술 연구용역"]  # 띄어쓰기 무시
+    assert camp.license_label(b, cfg).endswith("내 업종 아님")
+    assert camp.license_label(Bid("R2", "000", "x", licenses=[]), cfg) == "업종 제한없음"
+    assert camp.license_label(Bid("R3", "000", "x"), cfg) == "업종 확인필요"
+    assert camp.license_label(Bid("S2B-1", "", "x", source="S2B"), cfg) == ""  # 조회 안 하는 곳
+
+
+def test_licenses_saved_cached_and_shown(tmp_path, cfg):
+    rows = [item("R1", "진로캠프 운영"), item("R2", "취업캠프 위탁운영")]
+    client = LicenseClient(rows, {"R1": ["행사대행업/1169"]}, fail_license={"R2"})
+    db = tmp_path / "p.db"
+    out = run_camp(db_path=db, send_mail=False, config_dir=ROOT / "config", now=NOW, client=client)
+    got = {b.bid_no: b.licenses for b in out.new}
+    assert got == {"R1": ["행사대행업/1169"], "R2": None}  # 조회 실패는 '확인필요'
+    html = camp.camp_html(out, cfg)
+    assert "업종 행사대행업/1169" in html and "업종 확인필요" in html
+
+    # 다음 실행: 읽은 업종은 다시 묻지 않고, 실패한 공고만 다시 묻는다
+    again = LicenseClient(rows, {"R2": []})
+    run_camp(db_path=db, send_mail=False, config_dir=ROOT / "config",
+             now=datetime(2026, 10, 1, 7, 30, tzinfo=KST), client=again)
+    assert again.license_calls == ["R2"]
+    store = camp.CampStore(db)
+    assert json.loads(store.known("R1")["licenses"]) == ["행사대행업/1169"]
+    assert json.loads(store.known("R2")["licenses"]) == []
+    store.close()

@@ -4,6 +4,7 @@
 조달청_나라장터 입찰공고정보서비스 (공공데이터포털 15129394)
     목록  GET {BASE}/getBidPblancListInfoServc?inqryDiv=1&inqryBgnDt=YYYYMMDDHHMM&inqryEndDt=...&type=json
     지역  GET {BASE}/getBidPblancListInfoPrtcptPsblRgn?inqryDiv=2&bidNtceNo=...&type=json
+    업종  GET {BASE}/getBidPblancListInfoLicenseLimit?inqryDiv=2&bidNtceNo=...&type=json  (면허·업종 제한)
     응답  {"response": {"header": {"resultCode": "00"}, "body": {"totalCount": N, "items": [...]}}}
           인증 오류 등은 XML(<OpenAPI_ServiceResponse>…<returnAuthMsg>)로 온다.
 목록 API 에는 키워드 검색이 없어서 기간 안의 용역 공고를 모두 받아 공고명으로 거른다.
@@ -47,6 +48,9 @@ log = logging.getLogger(__name__)
 BASE = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService"
 LIST_OP = "getBidPblancListInfoServc"
 REGION_OP = "getBidPblancListInfoPrtcptPsblRgn"
+LICENSE_OP = "getBidPblancListInfoLicenseLimit"
+# 업종 제한 응답에서 업종 이름이 들어 있는 칸 (앞 칸이 비면 다음 칸을 본다)
+LICENSE_FIELDS = ("lcnsLmtNm", "permsnIndstrytyList", "indstrytyNm")
 ROWS = 500
 MAX_PAGES = 40
 
@@ -115,6 +119,7 @@ class CampConfig:
     s2b: dict = field(default_factory=dict)
     agencies: dict = field(default_factory=dict)
     support: dict = field(default_factory=dict)
+    my_licenses: list[str] = field(default_factory=list)  # 나라장터에 등록한 내 업종 (이름 일부나 업종코드)
 
 
 def load_camp_config(config_dir: Path = DEFAULT_CONFIG_DIR) -> CampConfig:
@@ -136,6 +141,7 @@ def load_camp_config(config_dir: Path = DEFAULT_CONFIG_DIR) -> CampConfig:
         s2b=dict(data.get("s2b") or {}),
         agencies=dict(data.get("agencies") or {}),
         support=dict(data.get("support") or {}),
+        my_licenses=[str(w) for w in (data.get("my_licenses") or [])],
     )
 
 
@@ -154,6 +160,7 @@ class Bid:
     notice_kind: str = ""  # 등록 / 변경 / 취소 / 재공고
     url: str = ""
     regions: list[str] | None = None  # 참가가능지역. [] = 제한 없음, None = 모름
+    licenses: list[str] | None = None  # 업종(면허) 제한. [] = 제한 없음, None = 모름 / 조회 안 함
     tier: str = ""
     source: str = SOURCE_G2B
     topic: str = ""  # TOPIC_CORE / TOPIC_EDU
@@ -167,6 +174,13 @@ class Bid:
         if self.regions is None:
             return "확인필요"
         return ", ".join(self.regions) if self.regions else "제한없음"
+
+    @property
+    def license_text(self) -> str:
+        """업종 제한 한 줄. 조회하지 않은 공고(S2B·기관 게시판)는 빈 글자."""
+        if self.licenses is None:
+            return "확인필요" if self.source == SOURCE_G2B else ""
+        return ", ".join(self.licenses) if self.licenses else "제한없음"
 
 
 # ---------------------------------------------------------------- 판정
@@ -210,6 +224,31 @@ def region_ok(regions: list[str] | None, cfg: CampConfig) -> bool | None:
     if not regions:
         return True
     return any("전국" in r or any(h in r for h in cfg.home_regions) for r in regions)
+
+
+def license_ok(bid: Bid, cfg: CampConfig) -> bool | None:
+    """내 업종으로 낼 수 있나. 업종을 모르거나 내 업종(my_licenses)을 적지 않았으면 None."""
+    if bid.licenses is None:
+        return None
+    if not bid.licenses:
+        return True
+    if not cfg.my_licenses:
+        return None
+    names = [_squash(x) for x in bid.licenses]
+    return any(_squash(m) in n for m in cfg.my_licenses for n in names)
+
+
+def license_label(bid: Bid, cfg: CampConfig) -> str:
+    """메일·로그용: '업종 제한없음' / '업종 행사대행업/1169 · 내 업종 아님' 등. 조회 안 한 공고는 빈 글자."""
+    text = bid.license_text
+    if not text:
+        return ""
+    ok = license_ok(bid, cfg)
+    if bid.licenses and ok is True:
+        text += " · 내 업종 맞음"
+    elif ok is False:
+        text += " · 내 업종 아님"
+    return f"업종 {text}"
 
 
 def small_enough(bid: Bid, cfg: CampConfig) -> bool:
@@ -292,6 +331,7 @@ class G2BClient:
         self.sleep = sleep
         self.calls = 0
         self.region_samples: list[dict] = []  # 진단용: 참가가능지역 응답 몇 건을 DB 에 남긴다
+        self.license_samples: list[dict] = []  # 진단용: 업종 제한 응답 몇 건
 
     def _get(self, op: str, params: dict, retry: bool = False) -> tuple[list[dict], int]:
         """retry: 접속 실패면 RETRY_WAITS 만큼 기다렸다 다시 시도 (목록 조회만. 공고별 지역 조회는 한 번)."""
@@ -342,6 +382,30 @@ class G2BClient:
             if name and name not in names:
                 names.append(name)
         return names
+
+    def licenses(self, bid_no: str, bid_ord: str) -> list[str]:
+        """업종(면허) 제한 이름 목록 ([] = 제한 없음). 예: ['행사대행업/1169']."""
+        items, total = self._get(
+            LICENSE_OP,
+            {"inqryDiv": "2", "bidNtceNo": bid_no, "bidNtceOrd": bid_ord or "000", "numOfRows": 100, "pageNo": 1},
+        )
+        if len(self.license_samples) < 5:
+            self.license_samples.append({"bid_no": bid_no, "ord": bid_ord, "total": total, "items": items[:3]})
+        return parse_licenses(items, bid_ord)
+
+
+def parse_licenses(items: list[dict], bid_ord: str = "") -> list[str]:
+    same_ord = [i for i in items if not bid_ord or str(i.get("bidNtceOrd", bid_ord)) == bid_ord] or items
+    names: list[str] = []
+    for i in same_ord:
+        for key in LICENSE_FIELDS:
+            value = str(i.get(key) or "").strip()
+            if value:
+                for name in re.split(r"\s*[,;]\s*", value):
+                    if name and name not in names:
+                        names.append(name)
+                break
+    return names
 
 
 def _dt(text) -> datetime | None:
@@ -415,7 +479,7 @@ class CampStore:
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(camp_bids)")}
-        for col in ("source", "topic"):  # 9/29 추가된 칸 (기존 DB 는 나라장터·진로 분야로 본다)
+        for col in ("source", "topic", "licenses"):  # 나중에 추가된 칸 (기존 DB 는 나라장터·진로 분야로 본다)
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE camp_bids ADD COLUMN {col} TEXT")
 
@@ -437,19 +501,21 @@ class CampStore:
             b.bid_ord, b.title, b.org, b.demand_org, _iso(b.posted_at), _iso(b.close_at), b.price, b.price_label,
             b.method, json.dumps(b.regions, ensure_ascii=False) if b.regions is not None else None, b.tier,
             b.notice_kind, b.url, b.source, b.topic,
+            json.dumps(b.licenses, ensure_ascii=False) if b.licenses is not None else None,
         )
         if row is None:
             self.conn.execute(
                 """INSERT INTO camp_bids (bid_ord, title, org, demand_org, posted_at, close_at, price, price_label,
-                       method, regions, tier, notice_kind, url, source, topic, bid_no, first_seen_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       method, regions, tier, notice_kind, url, source, topic, licenses, bid_no, first_seen_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (*values, b.bid_no, now.isoformat(timespec="seconds")),
             )
         else:
             self.conn.execute(
                 """UPDATE camp_bids SET bid_ord = ?, title = ?, org = ?, demand_org = ?, posted_at = ?, close_at = ?,
                        price = ?, price_label = ?, method = ?, regions = COALESCE(?, regions), tier = ?,
-                       notice_kind = ?, url = ?, source = ?, topic = ? WHERE bid_no = ?""",
+                       notice_kind = ?, url = ?, source = ?, topic = ?, licenses = COALESCE(?, licenses)
+                   WHERE bid_no = ?""",
                 (*values, b.bid_no),
             )
 
@@ -501,6 +567,7 @@ def _row_to_bid(r: sqlite3.Row) -> Bid:
         tier=r["tier"] or "",
         source=_col(r, "source") or SOURCE_G2B,
         topic=_col(r, "topic") or "",
+        licenses=json.loads(_col(r, "licenses")) if _col(r, "licenses") else None,
     )
 
 
@@ -583,11 +650,22 @@ def _collect_g2b(store: "CampStore", cfg: CampConfig, now: datetime, client: "G2
             except Exception as exc:  # noqa: BLE001 - 지역을 못 읽어도 공고는 알린다
                 log.warning("참가가능지역 조회 실패 %s: %s", b.bid_no, exc)
                 out.region_errors += 1
+        lookup = getattr(client, "licenses", None)
+        if row is not None and _col(row, "licenses") is not None and not (recheck and row["reported_at"] is None):
+            b.licenses = json.loads(row["licenses"])
+        elif lookup is not None:
+            try:
+                b.licenses = lookup(b.bid_no, b.bid_ord)
+                log.info("업종 제한 %s %s: %s", b.bid_no, b.title[:40], b.license_text)
+            except Exception as exc:  # noqa: BLE001 - 업종을 못 읽어도 공고는 알린다
+                log.warning("업종 제한 조회 실패 %s: %s", b.bid_no, exc)
+                diag["license_errors"] = diag.get("license_errors", 0) + 1
         b.tier = tier_of(b, cfg)
         store.save(b, now)
     out.calls = client.calls
     diag["methods"] = out.methods
     diag["region_samples"] = getattr(client, "region_samples", [])
+    diag["license_samples"] = getattr(client, "license_samples", [])
 
 
 def run_camp(
@@ -811,5 +889,5 @@ def camp_text(out: CampOutcome) -> str:
         price = f"{b.price:,}원" if b.price else "-"
         tag = "[교육] " if b.topic == TOPIC_EDU else ""
         lines.append(f"[{b.tier}] ~{close} | {b.source} | {b.demand_org or b.org} | {tag}{b.title} | {price}"
-                     f" | {b.region_text}\n  {b.url}")
+                     f" | {b.region_text}{' | 업종 ' + b.license_text if b.license_text else ''}\n  {b.url}")
     return "\n".join(lines)
