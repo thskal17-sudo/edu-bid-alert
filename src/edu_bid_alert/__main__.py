@@ -63,7 +63,8 @@ def cmd_camp(args) -> int:
         price = f"{b.price:,}원({b.price_label})" if b.price else "-"
         tag = "[교육] " if b.topic == "교육" else ""
         print(f"  [{b.tier}] ~{close} | {b.source} | {b.demand_org or b.org} | {tag}{b.title}")
-        print(f"          {b.method or '-'} | {price} | 참가지역 {b.region_text} | {b.url}")
+        lic = f" | 업종 {b.license_text}" if b.license_text else ""
+        print(f"          {b.method or '-'} | {price} | 참가지역 {b.region_text}{lic} | {b.url}")
     if out.closing_soon:
         print(f"마감임박 {len(out.closing_soon)}건")
     if out.region_errors:
