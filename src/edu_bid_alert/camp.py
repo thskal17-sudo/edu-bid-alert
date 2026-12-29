@@ -656,6 +656,7 @@ def _collect_g2b(store: "CampStore", cfg: CampConfig, now: datetime, client: "G2
         elif lookup is not None:
             try:
                 b.licenses = lookup(b.bid_no, b.bid_ord)
+                log.info("업종 제한 %s %s: %s", b.bid_no, b.title[:40], b.license_text)
             except Exception as exc:  # noqa: BLE001 - 업종을 못 읽어도 공고는 알린다
                 log.warning("업종 제한 조회 실패 %s: %s", b.bid_no, exc)
                 diag["license_errors"] = diag.get("license_errors", 0) + 1
